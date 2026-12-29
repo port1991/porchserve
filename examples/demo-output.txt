@@ -1,0 +1,38 @@
+$ curl -s -D - -o /dev/null http://127.0.0.1:18095/
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Length: 256
+Vary: Accept-Encoding
+Accept-Ranges: bytes
+ETag: "256-1798587547483608320"
+X-Content-Type-Options: nosniff
+Connection: close
+
+$ curl -s -o /dev/null -D - http://127.0.0.1:18095/docs
+HTTP/1.1 301 Moved Permanently
+Location: /docs/
+$ curl -s http://127.0.0.1:18095/docs/   (directory listing, HTML shortened)
+<title>Index of /docs/</title>
+<a href="/">root</a>
+<a href="/docs/">docs</a>
+<a href="../">../</a>
+<a href="data.json">data.json</a>
+<a href="guide.md">guide.md</a>
+$ curl -s -H 'Range: bytes=0-43' http://127.0.0.1:18095/big.txt
+HTTP/1.1 206 Partial Content
+Content-Range: bytes 0-43/54000
+
+The quick brown fox jumps over the lazy dog.
+$ curl -s -o /dev/null -w ... -H 'Accept-Encoding: gzip' http://127.0.0.1:18095/big.txt
+plain: 54000 bytes
+gzip:  237 bytes
+$ curl -s -o /dev/null -w '%{http_code}' -H 'If-None-Match: "82-1798587547483608320"' http://127.0.0.1:18095/style.css
+304
+$ curl -s -o /dev/null -w '%{http_code}' --path-as-is 'http://127.0.0.1:18095/../../etc/passwd'
+403
+$ curl -s -o /dev/null -w '%{http_code}' --path-as-is 'http://127.0.0.1:18095/..%2f..%2fetc/passwd'
+403
+$ curl -s -o /dev/null -w '%{http_code}' --path-as-is 'http://127.0.0.1:18095/missing.txt'
+404
+$ curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18095/
+405

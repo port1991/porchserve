@@ -1,0 +1,230 @@
+namespace porchserve
+
+pub struct Config {
+    pub root: str
+    pub listing: bool
+    pub gzip: bool
+    pub follow_outside: bool
+    pub quiet: bool
+}
+
+pub struct Response {
+    pub status: u16
+    pub head: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+}
+
+const LISTING_CSS: str = "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f6f7f9;color:#1f2328}header{background:#8b1e3f;color:#fff;padding:18px 28px}header h1{margin:0;font-size:20px;font-weight:600}header .crumbs a{color:#ffd6e0;text-decoration:none}header .crumbs{margin-top:6px;font-size:14px}main{max-width:960px;margin:24px auto;background:#fff;border:1px solid #e3e6ea;border-radius:10px;overflow:hidden}table{width:100%;border-collapse:collapse}th,td{padding:10px 16px;text-align:left;border-bottom:1px solid #eef0f3;font-size:14px}th{background:#fafbfc;color:#57606a;font-weight:600}tr:hover td{background:#fbf7f8}td.size,td.date{color:#57606a;white-space:nowrap}a{color:#8b1e3f;text-decoration:none}a:hover{text-decoration:underline}.dir a{font-weight:600}footer{max-width:960px;margin:12px auto 32px;color:#6e7781;font-size:12px;text-align:center}.icon{display:inline-block;width:1.4em}"
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None<Vec<u8>> }
+}
+
+// Fs.stat does not follow symlinks, so resolve first; resolve_target already rejected links that leave the root.
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    try { Option.Some(std.sys.Fs.lstat(real)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+}
+
+fn lstat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+}
+
+pub fn simple(status: u16, message: str, extra_headers: str) -> Response {
+    let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>${status} ${reason(status)}</title><style>body{font-family:system-ui,sans-serif;margin:60px auto;max-width:560px;color:#1f2328}h1{color:#8b1e3f}</style></head><body><h1>${status} ${reason(status)}</h1><p>${escape_html(message)}</p><hr><small>porchserve</small></body></html>\n"
+    let head = "HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\n${extra_headers}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    Response { status: status, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: std.bytes.Bytes.from_vec(std.bytes.of_str(body)) }
+}
+
+fn accepts_gzip(r: Request) -> bool {
+    match header(r, "accept-encoding") {
+        Option.Some(v) => {
+            let lv = lower_ascii(v)
+            for part in std.text.split(lv, ",") {
+                let p = std.text.trim(part)
+                if p == "gzip" || p.starts_with("gzip;") {
+                    if p.contains("q=0") && !p.contains("q=0.") { return false }
+                    return true
+                }
+            }
+            false
+        }
+        Option.None => false,
+    }
+}
+
+fn crumbs(rel: str) -> str {
+    let out = "<a href=\"/\">root</a>"
+    let acc = ""
+    for seg in std.text.split(rel, "/") {
+        if seg.len() == 0 { continue }
+        acc = "${acc}/${seg}"
+        out = "${out} / <a href=\"${url_encode_path(acc)}/\">${escape_html(seg)}</a>"
+    }
+    out
+}
+
+struct Item {
+    name: str
+    is_dir: bool
+    size: u64
+    mtime: i64
+}
+
+fn fmt_time(ns: i64) -> str {
+    // UTC date and time from Unix nanoseconds
+    let secs = ns / 1000000000
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    // civil from days (Howard Hinnant)
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    "${year}-${pad2(m)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)}"
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+pub fn listing_page(dir: str, rel: str, cfg: Config) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return Option.None<str> } }
+    let items: Vec<Item> = []
+    for e in entries {
+        let p = "${dir}/${e.name}"
+        let ls = lstat_of(p)
+        let is_link = match ls { Option.Some(s) => s.kind == std.sys.FileKind.Symlink, Option.None => false }
+        if is_link && !cfg.follow_outside {
+            let real = try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => "/nonexistent-unresolved-link" }
+            if !(real == cfg.root || real.starts_with("${cfg.root}/")) { continue }
+        }
+        let st = stat_of(p)
+        match st {
+            Option.Some(s) => items.push(Item { name: e.name.clone(), is_dir: s.kind == std.sys.FileKind.Dir, size: s.len, mtime: s.modified.ns }),
+            Option.None => {}
+        }
+    }
+    items.sort_by(|a, b| if a.is_dir != b.is_dir { if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater } } else { std.text.cmp(lower_ascii(a.name), lower_ascii(b.name)) })
+    let rows = std.bytes.Bytes.new()
+    if rel.len() > 0 {
+        rows.push_str("<tr class=\"dir\"><td><span class=\"icon\">&#128193;</span><a href=\"../\">../</a></td><td class=\"size\"></td><td class=\"date\"></td></tr>")
+    }
+    for it in items {
+        let slash = if it.is_dir { "/" } else { "" }
+        let icon = if it.is_dir { "&#128193;" } else { "&#128196;" }
+        let cls = if it.is_dir { " class=\"dir\"" } else { "" }
+        let size = if it.is_dir { "-" } else { human_size(it.size) }
+        rows.push_str("<tr${cls}><td><span class=\"icon\">${icon}</span><a href=\"${url_encode_path(it.name)}${slash}\">${escape_html(it.name)}${slash}</a></td><td class=\"size\">${size}</td><td class=\"date\">${fmt_time(it.mtime)} UTC</td></tr>")
+    }
+    let shown = if rel.len() == 0 { "/" } else if rel.ends_with("/") { "/${rel}" } else { "/${rel}/" }
+    let page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Index of ${escape_html(shown)}</title><style>${LISTING_CSS}</style></head><body><header><h1>Index of ${escape_html(shown)}</h1><div class=\"crumbs\">${crumbs(rel)}</div></header><main><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>${finish(rows)}</tbody></table></main><footer>${items.len()} items &middot; served by porchserve</footer></body></html>\n"
+    Option.Some(page)
+}
+
+fn html_response(status: u16, page: str, r: Request, cfg: Config, head_only: bool) -> Response {
+    let raw = std.bytes.Bytes.from_vec(std.bytes.of_str(page))
+    let gz = cfg.gzip && accepts_gzip(r) && raw.len() > 256
+    let body = if gz { std.bytes.Bytes.from_vec(std.compress.gzip.compress(raw)) } else { raw }
+    let enc = if gz { "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n" } else { "" }
+    let head = "HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\n${enc}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    Response { status: status, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: if head_only { std.bytes.Bytes.new() } else { body } }
+}
+
+fn etag_for(s: std.sys.Stat) -> str {
+    "\"${s.len}-${s.modified.ns}\""
+}
+
+pub fn handle(r: Request, cfg: Config) -> Response needs { std.sys.Fs } {
+    if !r.ok { return simple(400, "The request could not be parsed.", "") }
+    let head_only = r.method == "HEAD"
+    if r.method != "GET" && !head_only { return simple(405, "Only GET and HEAD are supported.", "Allow: GET, HEAD\r\n") }
+    if r.target.len() > 8192 { return simple(414, "The request target is too long.", "") }
+    let res = resolve_target(cfg.root, r.target, cfg.follow_outside)
+    if res.status != 200 { return simple(res.status, "The requested path is not available.", "") }
+    let st = match stat_of(res.path) { Option.Some(s) => s, Option.None => { return simple(404, "The requested file does not exist.", "") } }
+    if st.kind == std.sys.FileKind.Dir {
+        if !r.target.ends_with("/") && !target_path_ends_slash(r.target) {
+            let loc = url_encode_path(path_only(r.target))
+            return simple_redirect("${loc}/")
+        }
+        let index = "${res.path}/index.html"
+        let ist = lstat_of(index)
+        let has_index = match ist { Option.Some(s) => s.kind == std.sys.FileKind.File, Option.None => false }
+        if has_index {
+            return file_response(index, r, cfg, head_only)
+        }
+        if !cfg.listing { return simple(403, "Directory listing is disabled.", "") }
+        let page = match listing_page(res.path, res.rel, cfg) {
+            Option.Some(p) => p,
+            Option.None => { return simple(403, "The directory cannot be read.", "") }
+        }
+        return html_response(200, page, r, cfg, head_only)
+    }
+    if st.kind != std.sys.FileKind.File { return simple(403, "Only regular files are served.", "") }
+    file_response(res.path, r, cfg, head_only)
+}
+
+fn path_only(target: str) -> str {
+    let q: Option<u64> = try { Option.Some(target.find("?")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match q { Option.Some(k) => slice_str(target, 0, k), Option.None => target.clone() }
+}
+
+fn target_path_ends_slash(target: str) -> bool {
+    path_only(target).ends_with("/")
+}
+
+fn simple_redirect(loc: str) -> Response {
+    let body = "<!doctype html><title>301 Moved Permanently</title><a href=\"${escape_html(loc)}\">Moved</a>\n"
+    let head = "HTTP/1.1 301 Moved Permanently\r\nLocation: ${loc}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    Response { status: 301, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: std.bytes.Bytes.from_vec(std.bytes.of_str(body)) }
+}
+
+fn file_response(path: str, r: Request, cfg: Config, head_only: bool) -> Response needs { std.sys.Fs } {
+    let st = match stat_of(path) { Option.Some(s) => s, Option.None => { return simple(404, "The requested file does not exist.", "") } }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    let data = match read_file(real) { Option.Some(d) => d, Option.None => { return simple(403, "The file cannot be read.", "") } }
+    let mime = mime_for(path)
+    let etag = etag_for(st)
+    match header(r, "if-none-match") {
+        Option.Some(v) => {
+            if std.text.trim(v) == etag {
+                let head = "HTTP/1.1 304 Not Modified\r\nETag: ${etag}\r\nConnection: close\r\n\r\n"
+                return Response { status: 304, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: std.bytes.Bytes.new() }
+            }
+        }
+        Option.None => {}
+    }
+    let size = data.len()
+    let range = match header(r, "range") {
+        Option.Some(v) => {
+            let ignore = match header(r, "if-range") { Option.Some(ir) => std.text.trim(ir) != etag, Option.None => false }
+            if ignore { Range { status: 200, start: 0, end: 0 } } else { parse_range(v, size) }
+        }
+        Option.None => Range { status: 200, start: 0, end: 0 },
+    }
+    if range.status == 416 {
+        return simple(416, "The requested range is not satisfiable.", "Content-Range: bytes */${size}\r\n")
+    }
+    let wants_gzip = cfg.gzip && accepts_gzip(r) && compressible(mime)
+    if range.status == 206 {
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(data.slice(range.start, range.end + 1))
+        let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: ${mime}\r\nContent-Length: ${part.len()}\r\nContent-Range: bytes ${range.start}-${range.end}/${size}\r\nAccept-Ranges: bytes\r\nETag: ${etag}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        return Response { status: 206, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: if head_only { std.bytes.Bytes.new() } else { part } }
+    }
+    let raw = std.bytes.Bytes.from_vec(data)
+    let gz = wants_gzip && size > 0
+    let body = if gz { std.bytes.Bytes.from_vec(std.compress.gzip.compress(raw)) } else { raw }
+    let enc = if gz { "Content-Encoding: gzip\r\n" } else { "" }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: ${mime}\r\nContent-Length: ${body.len()}\r\n${enc}Vary: Accept-Encoding\r\nAccept-Ranges: bytes\r\nETag: ${etag}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    Response { status: 200, head: std.bytes.Bytes.from_vec(std.bytes.of_str(head)), body: if head_only { std.bytes.Bytes.new() } else { body } }
+}

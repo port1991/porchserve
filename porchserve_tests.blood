@@ -1,0 +1,94 @@
+namespace porchserve
+
+test "parses a request line and headers" {
+    let r = parse_request("GET /a%20b.txt?x=1 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n")
+    assert r.ok
+    assert r.method == "GET"
+    assert r.target == "/a%20b.txt?x=1"
+    assert r.headers.len() == 2
+    assert match header(r, "range") { Option.Some(v) => v == "bytes=0-3", Option.None => false }
+    assert match header(r, "accept") { Option.Some(_) => false, Option.None => true }
+}
+
+test "rejects malformed requests" {
+    assert !parse_request("GET /").ok
+    assert !parse_request("GET / SPDY/1\r\n").ok
+    assert !parse_request("GET / HTTP/1.1\r\nBroken header\r\n").ok
+}
+
+test "percent decoding" {
+    assert match percent_decode("/a%20b") { Option.Some(v) => v == "/a b", Option.None => false }
+    assert match percent_decode("/%2e%2e") { Option.Some(v) => v == "/..", Option.None => false }
+    assert match percent_decode("/caf%C3%A9") { Option.Some(v) => v == "/café", Option.None => false }
+    assert match percent_decode("/%zz") { Option.Some(_) => false, Option.None => true }
+    assert match percent_decode("/%2") { Option.Some(_) => false, Option.None => true }
+    assert match percent_decode("/a%00b") { Option.Some(_) => false, Option.None => true }
+}
+
+test "mime types" {
+    assert mime_for("a/b.HTML") == "text/html; charset=utf-8"
+    assert mime_for("x.css") == "text/css; charset=utf-8"
+    assert mime_for("x.png") == "image/png"
+    assert mime_for("x.unknown") == "application/octet-stream"
+    assert mime_for("noext") == "application/octet-stream"
+    assert compressible("text/plain; charset=utf-8")
+    assert !compressible("image/png")
+}
+
+test "byte ranges" {
+    let a = parse_range("bytes=0-9", 100)
+    assert a.status == 206 && a.start == 0 && a.end == 9
+    let b = parse_range("bytes=90-", 100)
+    assert b.status == 206 && b.start == 90 && b.end == 99
+    let c = parse_range("bytes=-10", 100)
+    assert c.status == 206 && c.start == 90 && c.end == 99
+    let d = parse_range("bytes=50-500", 100)
+    assert d.status == 206 && d.end == 99
+    let e = parse_range("bytes=100-", 100)
+    assert e.status == 416
+    let f = parse_range("bytes=0-1,5-6", 100)
+    assert f.status == 200
+    let g = parse_range("items=0-1", 100)
+    assert g.status == 200
+    let h = parse_range("bytes=-500", 100)
+    assert h.status == 206 && h.start == 0 && h.end == 99
+}
+
+test "html escaping and url encoding" {
+    assert escape_html("<a href=\"x\">&") == "&lt;a href=&quot;x&quot;&gt;&amp;"
+    assert url_encode_path("a b/c#d") == "a%20b/c%23d"
+    assert url_encode_path("plain-name_1.txt") == "plain-name_1.txt"
+}
+
+test "human sizes" {
+    assert human_size(512) == "512 B"
+    assert human_size(1024) == "1.0 KiB"
+    assert human_size(1536) == "1.5 KiB"
+    assert human_size(5 * 1024 * 1024) == "5.0 MiB"
+}
+
+test "date formatting" {
+    assert fmt_time(0) == "1970-01-01 00:00"
+    assert fmt_time(1700000000 * 1000000000) == "2023-11-14 22:13"
+    assert fmt_time(951782400 * 1000000000) == "2000-02-29 00:00"
+}
+
+test "argument parsing" {
+    let o = parse_args(["-p", "9000", "--bind=0.0.0.0", "--no-gzip", "www"])?
+    assert o.port == 9000u16
+    assert o.bind == "0.0.0.0"
+    assert !o.gzip && o.listing
+    assert o.dir == "www"
+    let bad: Result<Options, Fault> = try { Result.Ok(parse_args(["--port", "70000"])?) } catch { e => Result.Err(e) }
+    assert match bad { Result.Err(_) => true, Result.Ok(_) => false }
+    let unk: Result<Options, Fault> = try { Result.Ok(parse_args(["--wat"])?) } catch { e => Result.Err(e) }
+    assert match unk { Result.Err(_) => true, Result.Ok(_) => false }
+}
+
+test "error pages carry the status" {
+    let r = simple(404, "nope", "")
+    assert r.status == 404
+    let h = try { r.head.to_str()? } catch { std.Malformed { .. } => "invalid utf-8" }
+    assert h.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert reason(206) == "Partial Content"
+}

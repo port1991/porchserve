@@ -1,0 +1,205 @@
+namespace porchserve
+
+pub const VERSION: str = "porchserve 0.1.0"
+
+pub const USAGE: str = "porchserve - a static file server with directory listing, written in Blood
+
+Usage: porchserve [OPTIONS] [DIRECTORY]
+
+Options:
+  -p, --port PORT        port to listen on (default 8080; 0 picks a free port)
+  -b, --bind ADDRESS     IPv4 address to bind (default 127.0.0.1)
+      --no-listing       return 403 instead of a directory listing
+      --no-gzip          do not compress responses
+      --follow-outside   serve symlinks that point outside the root (off by default)
+  -q, --quiet            do not log requests
+  -h, --help             show this help
+  -V, --version          show the version
+"
+
+pub struct Options {
+    pub port: u16
+    pub bind: str
+    pub dir: str
+    pub listing: bool
+    pub gzip: bool
+    pub follow_outside: bool
+    pub quiet: bool
+    pub help: bool
+    pub version: bool
+}
+
+pub struct Fault {
+    pub msg: str
+}
+
+fn value_after(args: Vec<str>, i: u64, flag: str) -> str fails { Fault } {
+    if i >= args.len() { fail Fault { msg: "${flag} needs a value" } }
+    args[i].clone()
+}
+
+pub fn parse_args(args: Vec<str>) -> Options fails { Fault } {
+    let o = Options { port: 8080u16, bind: "127.0.0.1", dir: ".", listing: true, gzip: true, follow_outside: false, quiet: false, help: false, version: false }
+    let i = 0u64
+    let dirs = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        let flag = a.clone()
+        let inline: Option<str> = Option.None<str>
+        if a.starts_with("--") {
+            let eq: Option<u64> = try { Option.Some(a.find("=")?) } catch { std.NotFound { .. } => Option.None<u64> }
+            match eq {
+                Option.Some(k) => { flag = slice_str(a, 0, k); inline = Option.Some(slice_str(a, k + 1, a.len())) },
+                Option.None => {}
+            }
+        }
+        if flag == "-h" || flag == "--help" { o.help = true }
+        else if flag == "-V" || flag == "--version" { o.version = true }
+        else if flag == "--no-listing" { o.listing = false }
+        else if flag == "--no-gzip" { o.gzip = false }
+        else if flag == "--follow-outside" { o.follow_outside = true }
+        else if flag == "-q" || flag == "--quiet" { o.quiet = true }
+        else if flag == "-p" || flag == "--port" {
+            let v = match inline { Option.Some(x) => x, Option.None => { let x = value_after(args, i, flag)?; i = i + 1; x } }
+            let n = try { std.text.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => { fail Fault { msg: "bad port '${v}'" } } }
+            if n > 65535 { fail Fault { msg: "bad port '${v}'" } }
+            o.port = n.to_u16()
+        }
+        else if flag == "-b" || flag == "--bind" {
+            let v = match inline { Option.Some(x) => x, Option.None => { let x = value_after(args, i, flag)?; i = i + 1; x } }
+            o.bind = v
+        }
+        else if a.starts_with("-") && a.len() > 1 { fail Fault { msg: "unknown option '${a}'" } }
+        else {
+            o.dir = a
+            dirs = dirs + 1
+            if dirs > 1 { fail Fault { msg: "only one directory can be served" } }
+        }
+    }
+    o
+}
+
+fn find_head_end(buf: std.bytes.Bytes) -> Option<u64> {
+    if buf.len() < 4 { return Option.None<u64> }
+    for i in 0..(buf.len() - 3) {
+        if buf.byte(i) == 13u8 && buf.byte(i + 1) == 10u8 && buf.byte(i + 2) == 13u8 && buf.byte(i + 3) == 10u8 {
+            return Option.Some(i)
+        }
+    }
+    Option.None<u64>
+}
+
+fn send_all(c: std.os.Fd, data: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent = 0u64
+    while sent < data.len() {
+        let n = try { std.sys.Net.send_from(c, data, sent)? } catch { std.sys.IoError { .. } => { return false } }
+        if n == 0 { return false }
+        sent = sent + n
+    }
+    true
+}
+
+fn send_response(c: std.os.Fd, resp: Response) -> bool needs { std.sys.Net } {
+    if !send_all(c, resp.head) { return false }
+    if resp.body.len() > 0 { return send_all(c, resp.body) }
+    true
+}
+
+pub fn serve_connection(move c: std.os.Fd, cfg: Config) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let status = 0u16
+    let target = ""
+    let method = ""
+    let done = false
+    while !done {
+        let end = find_head_end(buf)
+        match end {
+            Option.Some(k) => {
+                let head = try { buf.to_str_range(0, k)? } catch { std.Malformed { .. } => "GET / HTTP/1.1" }
+                let req = parse_request(head)
+                method = req.method.clone()
+                target = req.target.clone()
+                let resp = handle(req, cfg)
+                status = resp.status
+                let _ = send_response(c, resp)
+                done = true
+            }
+            Option.None => {
+                if buf.len() > 16384 {
+                    let _ = send_response(c, simple(431, "The request headers are too large.", ""))
+                    status = 431
+                    done = true
+                } else {
+                    let before = buf.len()
+                    let n = try { std.sys.Net.recv_upto(c, mut buf, 8192)? } catch { std.sys.IoError { .. } => 0u64 }
+                    if n == 0 || buf.len() == before {
+                        if buf.len() > 0 {
+                            let _ = send_response(c, simple(400, "The request ended before the headers were complete.", ""))
+                            status = 400
+                        }
+                        done = true
+                    }
+                }
+            }
+        }
+    }
+    if !cfg.quiet && status != 0 { std.sys.Stdio.eprintln("${method} ${target} ${status}") }
+    std.sys.Net.close_quiet(move c)
+    0
+}
+
+fn reap(move handles: Vec<std.sys.Thread<u64>>) -> Vec<std.sys.Thread<u64>> {
+    let keep: Vec<std.sys.Thread<u64>> = []
+    let finished: Vec<std.sys.Thread<u64>> = []
+    handles.drain_with({ move h => {
+        if std.sys.Thread.is_finished(h) { finished.push(h) } else { keep.push(h) }
+    } })
+    finished.drain_with({ move h => { let _ = std.sys.Thread.join(move h) } })
+    keep
+}
+
+pub fn serve_forever(move l: std.os.Fd, cfg: Config) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options {}
+    let handles: Vec<std.sys.Thread<u64>> = []
+    let count = 0u64
+    while true {
+        let c = try { std.sys.Net.accept(l)? } catch { std.sys.IoError { .. } => { continue } }
+        let spawned = std.sys.Thread.spawn((move c, cfg.clone()), opts, { move job => serve_connection(move job.0, job.1) })
+        match spawned {
+            Result.Ok(h) => handles.push(h),
+            Result.Err(e) => {
+                // no thread available: serve on this thread
+                let job = e.arg; let _ = serve_connection(move job.0, job.1)
+            }
+        }
+        count = count + 1
+        if handles.len() > 64 { handles = reap(move handles) }
+    }
+    std.sys.Net.close_quiet(move l)
+    handles.drain_with({ move h => { let _ = std.sys.Thread.join(move h) } })
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Threads, std.sys.Env } {
+    let parsed: Result<Options, str> = try { Result.Ok(parse_args(std.os.args())?) } catch { Fault { msg: why } => Result.Err(why.clone()) }
+    let o = match parsed {
+        Result.Ok(x) => x,
+        Result.Err(msg) => { std.sys.Stdio.eprintln("porchserve: ${msg}\nTry 'porchserve --help'."); return 2 }
+    }
+    if o.help { try { std.sys.Stdio.write_out(USAGE)? } catch { std.sys.IoError { .. } => { return 1 } }; return 0 }
+    if o.version { try { std.sys.Stdio.write_out("${VERSION}\n")? } catch { std.sys.IoError { .. } => { return 1 } }; return 0 }
+    let root = try { std.sys.Fs.resolve(o.dir)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("porchserve: cannot open directory '${o.dir}'"); return 2 } }
+    let st = try { Option.Some(std.sys.Fs.stat(root)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+    match st {
+        Option.Some(s) => { if s.kind != std.sys.FileKind.Dir { std.sys.Stdio.eprintln("porchserve: '${o.dir}' is not a directory"); return 2 } }
+        Option.None => { std.sys.Stdio.eprintln("porchserve: cannot open directory '${o.dir}'"); return 2 }
+    }
+    while root.len() > 1 && root.ends_with("/") { root = slice_str(root, 0, root.len() - 1) }
+    let ip = try { std.sys.Ipv4Addr.parse(o.bind)? } catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("porchserve: bad bind address '${o.bind}'"); return 2 } }
+    let l = try { std.sys.Net.listen(std.sys.SocketAddr.v4(ip, o.port), std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("porchserve: cannot listen on ${o.bind}:${o.port}"); return 2 } }
+    let port = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError { .. } => o.port }
+    if !o.quiet { std.sys.Stdio.eprintln("porchserve: serving ${root} at http://${o.bind}:${port}/") }
+    let cfg = Config { root: root, listing: o.listing, gzip: o.gzip, follow_outside: o.follow_outside, quiet: o.quiet }
+    serve_forever(move l, cfg)
+}

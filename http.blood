@@ -1,0 +1,261 @@
+namespace porchserve
+
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub version: str
+    pub headers: Vec<(str, str)>
+    pub ok: bool
+}
+
+pub fn header(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if lower_ascii(h.0) == name { return Option.Some(h.1.clone()) }
+    }
+    Option.None<str>
+}
+
+pub fn lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn slice_str(s: str, a: u64, b: u64) -> str {
+    match std.text.get_view(s, a, b) {
+        Option.Some(v) => "${v}",
+        Option.None => "",
+    }
+}
+
+pub fn parse_request(head: str) -> Request {
+    let lines = std.text.split(head, "\r\n")
+    let bad = Request { method: "", target: "", version: "", headers: [], ok: false }
+    if lines.len() == 0 { return bad }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() != 3 { return bad }
+    if !parts[2].starts_with("HTTP/") { return bad }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.len() == 0 { continue }
+        let colon: Option<u64> = try { Option.Some(line.find(":")?) } catch { std.NotFound { .. } => Option.None<u64> }
+        match colon {
+            Option.Some(k) => headers.push((std.text.trim(slice_str(line, 0, k)), std.text.trim(slice_str(line, k + 1, line.len())))),
+            Option.None => { return bad }
+        }
+    }
+    Request { method: parts[0].clone(), target: parts[1].clone(), version: parts[2].clone(), headers: headers, ok: true }
+}
+
+fn hex_val(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return Option.Some((c - 48u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return Option.Some((c - 97u8).to_u64() + 10) }
+    if c >= 65u8 && c <= 70u8 { return Option.Some((c - 65u8).to_u64() + 10) }
+    Option.None<u64>
+}
+
+/// Percent-decodes a URL path. Returns none on bad escapes or decoded NUL/invalid UTF-8.
+pub fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37u8 {
+            if i + 2 >= s.len() { return Option.None<str> }
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            match (hi, lo) {
+                (Option.Some(a), Option.Some(b)) => out.push_byte((a * 16 + b).to_u8()),
+                _ => { return Option.None<str> }
+            }
+            i = i + 3
+        } else {
+            out.push_byte(c)
+            i = i + 1
+        }
+    }
+    let bytes = out
+    for k in 0..bytes.len() {
+        if bytes.byte(k) == 0u8 { return Option.None<str> }
+    }
+    let t: Option<str> = try { Option.Some(bytes.to_str()?) } catch { std.Malformed { .. } => Option.None<str> }
+    t
+}
+
+pub struct Resolved {
+    pub status: u16
+    pub path: str
+    pub rel: str
+}
+
+fn has_dotdot(path: str) -> bool {
+    for seg in std.text.split(path, "/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+fn inside(root: str, p: str) -> bool {
+    p == root || p.starts_with("${root}/")
+}
+
+/// Maps a request target to a filesystem path under `root` (an absolute resolved directory).
+/// Rejects traversal, NUL and symlinks that lead outside the root.
+pub fn resolve_target(root: str, target: str, follow_outside: bool) -> Resolved needs { std.sys.Fs } {
+    let t = target.clone()
+    let q: Option<u64> = try { Option.Some(t.find("?")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match q { Option.Some(k) => { t = slice_str(t, 0, k) }, Option.None => {} }
+    let h: Option<u64> = try { Option.Some(t.find("#")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match h { Option.Some(k) => { t = slice_str(t, 0, k) }, Option.None => {} }
+    if !t.starts_with("/") { return Resolved { status: 400, path: "", rel: "" } }
+    let decoded = match percent_decode(t) {
+        Option.Some(d) => d,
+        Option.None => { return Resolved { status: 400, path: "", rel: "" } }
+    }
+    if has_dotdot(decoded) { return Resolved { status: 403, path: "", rel: "" } }
+    let rel = decoded.clone()
+    while rel.starts_with("/") { rel = slice_str(rel, 1, rel.len()) }
+    let full = if rel.len() == 0 { root.clone() } else { "${root}/${rel}" }
+    // reject symlinks anywhere along the path unless they stay inside the root
+    let real = try { std.sys.Fs.resolve(full)? } catch { std.sys.IoError { .. } => full.clone() }
+    if !follow_outside && !inside(root, real) { return Resolved { status: 403, path: "", rel: "" } }
+    // a symlink whose target is missing still must not be served if it points outside; resolve fails then, check read_link chain
+    let lst = try { Option.Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+    match lst {
+        Option.None => { return Resolved { status: 404, path: full, rel: rel } }
+        Option.Some(s) => {
+            if s.kind == std.sys.FileKind.Symlink && !follow_outside {
+                let target_real = try { Option.Some(std.sys.Fs.resolve(full)?) } catch { std.sys.IoError { .. } => Option.None<str> }
+                match target_real {
+                    Option.Some(x) => { if !inside(root, x) { return Resolved { status: 403, path: "", rel: "" } } }
+                    Option.None => { return Resolved { status: 404, path: full, rel: rel } }
+                }
+            }
+            if s.kind == std.sys.FileKind.Other { return Resolved { status: 403, path: "", rel: "" } }
+        }
+    }
+    Resolved { status: 200, path: full, rel: rel }
+}
+
+pub fn mime_for(path: str) -> str {
+    let name = lower_ascii(path)
+    let dot: Option<u64> = try { Option.Some(name.rfind(".")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    let ext = match dot { Option.Some(k) => slice_str(name, k + 1, name.len()), Option.None => "" }
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" || ext == "map" { return "application/json" }
+    if ext == "txt" || ext == "text" || ext == "log" || ext == "md" { return "text/plain; charset=utf-8" }
+    if ext == "xml" { return "application/xml" }
+    if ext == "csv" { return "text/csv; charset=utf-8" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "pdf" { return "application/pdf" }
+    if ext == "zip" { return "application/zip" }
+    if ext == "gz" { return "application/gzip" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "ttf" { return "font/ttf" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "mp4" { return "video/mp4" }
+    if ext == "webm" { return "video/webm" }
+    "application/octet-stream"
+}
+
+pub fn compressible(mime: str) -> bool {
+    mime.starts_with("text/") || mime.starts_with("application/json") || mime.starts_with("application/xml") || mime.starts_with("image/svg") || mime.starts_with("application/wasm") || mime.starts_with("text/javascript")
+}
+
+@derive(Copy)
+pub struct Range {
+    pub status: u16
+    pub start: u64
+    pub end: u64
+}
+
+/// Parses a single byte range. status 200 = no/ignored range, 206 = partial, 416 = unsatisfiable.
+pub fn parse_range(value: str, size: u64) -> Range {
+    let none = Range { status: 200, start: 0, end: if size == 0 { 0 } else { size - 1 } }
+    if !value.starts_with("bytes=") { return none }
+    let spec = slice_str(value, 6, value.len())
+    if spec.contains(",") { return none }
+    let dash: Option<u64> = try { Option.Some(spec.find("-")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    let d = match dash { Option.Some(k) => k, Option.None => { return none } }
+    let a = std.text.trim(slice_str(spec, 0, d))
+    let b = std.text.trim(slice_str(spec, d + 1, spec.len()))
+    if a.len() == 0 {
+        // suffix range: last N bytes
+        let n = try { std.text.parse_u64(b)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return none } }
+        if n == 0 || size == 0 { return Range { status: 416, start: 0, end: 0 } }
+        let start = if n >= size { 0 } else { size - n }
+        return Range { status: 206, start: start, end: size - 1 }
+    }
+    let start = try { std.text.parse_u64(a)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return none } }
+    let end = if b.len() == 0 { if size == 0 { 0 } else { size - 1 } } else { try { std.text.parse_u64(b)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return none } } }
+    if size == 0 || start >= size { return Range { status: 416, start: 0, end: 0 } }
+    let e = if end >= size { size - 1 } else { end }
+    if e < start { return none }
+    Range { status: 206, start: start, end: e }
+}
+
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else if c == 34u8 { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+    finish(out)
+}
+
+pub fn finish(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b) }
+}
+
+pub fn url_encode_path(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 || c == 47u8
+        if safe { out.push_byte(c) } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        }
+    }
+    finish(out)
+}
+
+pub fn human_size(n: u64) -> str {
+    if n < 1024 { return "${n} B" }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    let v = n.to_f64() / 1024.0
+    let u = 0u64
+    while v >= 1024.0 && u < 3 { v = v / 1024.0; u = u + 1 }
+    let tenths = (v * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10} ${units[u]}"
+}
+
+pub fn reason(status: u16) -> str {
+    if status == 200 { return "OK" }
+    if status == 206 { return "Partial Content" }
+    if status == 301 { return "Moved Permanently" }
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 414 { return "URI Too Long" }
+    if status == 416 { return "Range Not Satisfiable" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    "Unknown"
+}

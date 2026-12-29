@@ -1,0 +1,6 @@
+Package {
+    name: "porchserve"
+    version: "0.1.0"
+    entry: "porchserve.main"
+    deps: []
+}
