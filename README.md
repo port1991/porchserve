@@ -1,5 +1,7 @@
 # porchserve
 
+[![CI](https://github.com/port1991/porchserve/actions/workflows/ci.yml/badge.svg)](https://github.com/port1991/porchserve/actions/workflows/ci.yml)
+
 A small static HTTP file server with directory listings, written in Blood. It serves files from one directory, with MIME types, byte ranges, gzip, ETags and protection against path traversal and symlinks that leave the root.
 
 porchserve is an independent project by zatoshi.dev, built with the Blood programming language. It is not affiliated with or endorsed by the Blood project.
